@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use russh::ChannelMsg;
 use russh::client;
 use russh::keys::ssh_key::HashAlg;
-use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{PrivateKeyWithHashAlg, load_public_key, load_secret_key};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -508,7 +508,7 @@ async fn authenticate(
                     }
                 }
             }
-            AuthMethod::Agent => match authenticate_with_agent(session, user).await {
+            AuthMethod::Agent => match authenticate_with_agent(session, host, user).await {
                 Ok(authenticated) => authenticated,
                 Err(error) => {
                     failure_messages.push(format!("agent: {error}"));
@@ -552,16 +552,17 @@ async fn authenticate_identity_file(
 #[cfg(unix)]
 async fn authenticate_with_agent(
     session: &mut client::Handle<ClientHandler>,
+    host: &HostEntry,
     user: &str,
 ) -> Result<bool, String> {
     let mut agent = russh::keys::agent::client::AgentClient::connect_env()
         .await
         .map_err(|error| error.to_string())?;
-    for identity in agent
+    let identities = agent
         .request_identities()
         .await
-        .map_err(|error| error.to_string())?
-    {
+        .map_err(|error| error.to_string())?;
+    for identity in ordered_agent_identities(identities, preferred_agent_identities(host)) {
         let key = identity.public_key().into_owned();
         let hash_alg = session
             .best_supported_rsa_hash()
@@ -582,17 +583,18 @@ async fn authenticate_with_agent(
 #[cfg(windows)]
 async fn authenticate_with_agent(
     session: &mut client::Handle<ClientHandler>,
+    host: &HostEntry,
     user: &str,
 ) -> Result<bool, String> {
     let sock = windows_agent_pipe(std::env::var("SSH_AUTH_SOCK").ok().as_deref());
     let mut agent = russh::keys::agent::client::AgentClient::connect_named_pipe(sock)
         .await
         .map_err(|error| error.to_string())?;
-    for identity in agent
+    let identities = agent
         .request_identities()
         .await
-        .map_err(|error| error.to_string())?
-    {
+        .map_err(|error| error.to_string())?;
+    for identity in ordered_agent_identities(identities, preferred_agent_identities(host)) {
         let key = identity.public_key().into_owned();
         let hash_alg = session
             .best_supported_rsa_hash()
@@ -616,6 +618,48 @@ fn windows_agent_pipe(ssh_auth_sock: Option<&str>) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or(r"\\.\pipe\openssh-ssh-agent")
         .to_string()
+}
+
+fn preferred_agent_identities(host: &HostEntry) -> Vec<russh::keys::ssh_key::PublicKey> {
+    host.identity_files
+        .iter()
+        .filter_map(|path| load_public_key(path).ok())
+        .collect()
+}
+
+fn ordered_agent_identities(
+    identities: Vec<russh::keys::agent::AgentIdentity>,
+    preferred: Vec<russh::keys::ssh_key::PublicKey>,
+) -> Vec<russh::keys::agent::AgentIdentity> {
+    if preferred.is_empty() {
+        return identities;
+    }
+
+    ordered_by_preference(identities, |identity| {
+        let public_key = identity.public_key();
+        preferred
+            .iter()
+            .any(|preferred| public_key.as_ref() == preferred)
+    })
+}
+
+fn ordered_by_preference<T: Clone>(
+    identities: Vec<T>,
+    is_preferred: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut ordered = Vec::with_capacity(identities.len());
+    ordered.extend(
+        identities
+            .iter()
+            .filter(|identity| is_preferred(identity))
+            .cloned(),
+    );
+    ordered.extend(
+        identities
+            .into_iter()
+            .filter(|identity| !is_preferred(identity)),
+    );
+    ordered
 }
 
 async fn read_channel_messages(
@@ -817,6 +861,14 @@ mod tests {
             super::windows_agent_pipe(None),
             r"\\.\pipe\openssh-ssh-agent"
         );
+    }
+
+    #[test]
+    fn ordered_agent_identities_prioritizes_configured_public_keys() {
+        let identities = vec!["git", "jp", "sg", "github"];
+        let ordered = super::ordered_by_preference(identities, |identity| *identity == "sg");
+
+        assert_eq!(ordered, vec!["sg", "git", "jp", "github"]);
     }
 
     #[test]
