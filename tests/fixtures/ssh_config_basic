@@ -1,0 +1,15 @@
+Host prod
+    HostName prod.example.com
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519_prod
+    IdentitiesOnly yes
+    ForwardAgent no
+
+Host staging web-*
+    HostName staging.example.com
+    User ubuntu
+    ForwardAgent yes
+
+Host *
+    User fallback
