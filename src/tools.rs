@@ -35,7 +35,7 @@ pub struct HostInfo {
     pub alias: String,
     pub hostname: String,
     pub user: Option<String>,
-    pub port: u16,
+    pub port: i32,
     pub identity_files: Vec<String>,
     pub identities_only: bool,
     pub forward_agent: bool,
@@ -158,32 +158,32 @@ pub struct SftpSuccessResponse {
 pub struct ForwardLocalRequest {
     pub host: String,
     pub bind_host: String,
-    pub bind_port: u16,
+    pub bind_port: i32,
     pub remote_host: String,
-    pub remote_port: u16,
+    pub remote_port: i32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ForwardRemoteRequest {
     pub host: String,
     pub bind_host: String,
-    pub bind_port: u16,
+    pub bind_port: i32,
     pub local_host: String,
-    pub local_port: u16,
+    pub local_port: i32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ForwardDynamicRequest {
     pub host: String,
     pub bind_host: String,
-    pub bind_port: u16,
+    pub bind_port: i32,
 }
 
 #[derive(Debug, Serialize, JsonSchema, PartialEq, Eq)]
 pub struct ForwardResponse {
     pub forward_id: String,
     pub bind_host: String,
-    pub bind_port: u16,
+    pub bind_port: i32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -213,7 +213,7 @@ impl SshMcpServer {
                     alias: host.alias.clone(),
                     hostname: host.hostname.clone(),
                     user: host.user.clone(),
-                    port: host.port,
+                    port: i32::from(host.port),
                     identity_files: host
                         .identity_files
                         .iter()
@@ -493,13 +493,21 @@ impl SshMcpServer {
             Ok(host) => host,
             Err(error) => return Ok(app_error_tool_result(error)),
         };
+        let bind_port = match tool_port(request.bind_port) {
+            Ok(port) => port,
+            Err(error) => return Ok(app_error_tool_result(error)),
+        };
+        let remote_port = match tool_port(request.remote_port) {
+            Ok(port) => port,
+            Err(error) => return Ok(app_error_tool_result(error)),
+        };
         let handle = forwarding_service(&self.state)
             .forward_local(
                 host,
                 request.bind_host,
-                request.bind_port,
+                bind_port,
                 request.remote_host,
-                request.remote_port,
+                remote_port,
             )
             .await
             .map_err(app_error_tool_result);
@@ -518,13 +526,21 @@ impl SshMcpServer {
             Ok(host) => host,
             Err(error) => return Ok(app_error_tool_result(error)),
         };
+        let bind_port = match tool_port(request.bind_port) {
+            Ok(port) => port,
+            Err(error) => return Ok(app_error_tool_result(error)),
+        };
+        let local_port = match tool_port(request.local_port) {
+            Ok(port) => port,
+            Err(error) => return Ok(app_error_tool_result(error)),
+        };
         let handle = forwarding_service(&self.state)
             .forward_remote(
                 host,
                 request.bind_host,
-                request.bind_port,
+                bind_port,
                 request.local_host,
-                request.local_port,
+                local_port,
             )
             .await
             .map_err(app_error_tool_result);
@@ -543,8 +559,12 @@ impl SshMcpServer {
             Ok(host) => host,
             Err(error) => return Ok(app_error_tool_result(error)),
         };
+        let bind_port = match tool_port(request.bind_port) {
+            Ok(port) => port,
+            Err(error) => return Ok(app_error_tool_result(error)),
+        };
         let handle = forwarding_service(&self.state)
-            .forward_dynamic(host, request.bind_host, request.bind_port)
+            .forward_dynamic(host, request.bind_host, bind_port)
             .await
             .map_err(app_error_tool_result);
         forward_tool_result(handle)
@@ -666,6 +686,12 @@ fn ensure_sftp_transfer_within_limit(size: usize, limit: usize) -> Result<(), Ap
     Ok(())
 }
 
+fn tool_port(port: i32) -> Result<u16, AppError> {
+    u16::try_from(port).map_err(|_| AppError::ForwardFailed {
+        message: format!("port {port} is outside the valid range 0-65535"),
+    })
+}
+
 fn forwarding_service(state: &AppState) -> ForwardingService {
     ForwardingService::with_registry(
         state.settings.host_key_policy.clone(),
@@ -683,7 +709,7 @@ fn forward_tool_result(
     let content = Content::json(ForwardResponse {
         forward_id: handle.id,
         bind_host: handle.bind_host,
-        bind_port: handle.bind_port,
+        bind_port: i32::from(handle.bind_port),
     })?;
     Ok(CallToolResult::success(vec![content]))
 }
@@ -784,6 +810,27 @@ mod tests {
         };
 
         assert_eq!(super::effective_max_output_bytes(&request, &settings), 4096);
+    }
+
+    #[test]
+    fn tool_port_accepts_valid_port() {
+        assert_eq!(super::tool_port(65_535).unwrap(), 65_535);
+    }
+
+    #[test]
+    fn tool_port_rejects_out_of_range_port() {
+        assert!(matches!(
+            super::tool_port(65_536),
+            Err(AppError::ForwardFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn tool_port_rejects_negative_port() {
+        assert!(matches!(
+            super::tool_port(-1),
+            Err(AppError::ForwardFailed { .. })
+        ));
     }
 
     #[test]
